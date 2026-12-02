@@ -1,4 +1,5 @@
 #include "cabinet.h"
+#include "openamp/wav_reader.h"
 #include <cmath>
 #include <algorithm>
 #include <fstream>
@@ -272,88 +273,15 @@ void CabinetSimulator::generateBuiltinIR(CabinetType type) {
 }
 
 bool CabinetSimulator::loadIR(const std::string& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return false;
+    // Bounds-checked parse (see openamp/wav_reader.h)
+    WavData wav;
+    std::string error;
+    if (!readWav(path, wav, error)) return false;
+    const uint32_t wavSampleRate = wav.sampleRate;
+    std::vector<float> samples = std::move(wav.samples);
 
-    // Read RIFF header
-    char riff[4];
-    file.read(riff, 4);
-    if (std::strncmp(riff, "RIFF", 4) != 0) return false;
-
-    uint32_t fileSize;
-    file.read(reinterpret_cast<char*>(&fileSize), 4);
-
-    char wave[4];
-    file.read(wave, 4);
-    if (std::strncmp(wave, "WAVE", 4) != 0) return false;
-
-    // Parse chunks
-    uint16_t numChannels = 0;
-    uint32_t wavSampleRate = 0;
-    uint16_t bitsPerSample = 0;
-    std::vector<float> samples;
-    bool foundFmt = false, foundData = false;
-
-    while (file && (!foundFmt || !foundData)) {
-        char chunkId[4];
-        uint32_t chunkSize;
-        file.read(chunkId, 4);
-        if (!file) break;
-        file.read(reinterpret_cast<char*>(&chunkSize), 4);
-        if (!file) break;
-
-        if (std::strncmp(chunkId, "fmt ", 4) == 0) {
-            uint16_t audioFormat;
-            file.read(reinterpret_cast<char*>(&audioFormat), 2);
-            if (audioFormat != 1) return false;  // PCM only
-            file.read(reinterpret_cast<char*>(&numChannels), 2);
-            file.read(reinterpret_cast<char*>(&wavSampleRate), 4);
-            uint32_t byteRate; file.read(reinterpret_cast<char*>(&byteRate), 4);
-            uint16_t blockAlign; file.read(reinterpret_cast<char*>(&blockAlign), 2);
-            file.read(reinterpret_cast<char*>(&bitsPerSample), 2);
-            if (chunkSize > 16) file.seekg(chunkSize - 16, std::ios::cur);
-            foundFmt = true;
-        } else if (std::strncmp(chunkId, "data", 4) == 0) {
-            size_t numSamples = chunkSize / (bitsPerSample / 8);
-            samples.resize(numSamples);
-            if (bitsPerSample == 16) {
-                std::vector<int16_t> raw(numSamples);
-                file.read(reinterpret_cast<char*>(raw.data()), chunkSize);
-                for (size_t i = 0; i < numSamples; ++i)
-                    samples[i] = raw[i] / 32768.0f;
-            } else if (bitsPerSample == 24) {
-                for (size_t i = 0; i < numSamples; ++i) {
-                    uint8_t bytes[3];
-                    file.read(reinterpret_cast<char*>(bytes), 3);
-                    int32_t s = bytes[0] | (bytes[1] << 8) | (bytes[2] << 16);
-                    if (s & 0x800000) s |= 0xFF000000;
-                    samples[i] = s / 8388608.0f;
-                }
-            } else if (bitsPerSample == 32) {
-                // 32-bit WAV: assume IEEE float (most common), not integer PCM
-                std::vector<float> raw(numSamples);
-                file.read(reinterpret_cast<char*>(raw.data()), chunkSize);
-                for (size_t i = 0; i < numSamples; ++i)
-                    samples[i] = raw[i];
-            } else {
-                return false;
-            }
-            foundData = true;
-        } else {
-            file.seekg(chunkSize, std::ios::cur);
-        }
-    }
-
-    if (!foundFmt || !foundData || samples.empty()) return false;
-
-    // Convert stereo to mono
-    if (numChannels == 2) {
-        std::vector<float> mono;
-        mono.reserve(samples.size() / 2);
-        for (size_t i = 0; i + 1 < samples.size(); i += 2)
-            mono.push_back((samples[i] + samples[i + 1]) * 0.5f);
-        samples = std::move(mono);
-    }
+    // Convert to mono (any channel count)
+    downmixToMono(samples, wav.numChannels);
 
     // Resample if needed (linear interpolation)
     if (wavSampleRate != static_cast<uint32_t>(sampleRate_)) {

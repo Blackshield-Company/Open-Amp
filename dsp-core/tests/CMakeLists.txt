@@ -18,6 +18,7 @@ set(TEST_SOURCES
     test_delay.cpp
     test_reverb.cpp
     test_preset_store.cpp
+    test_wav_reader.cpp
 )
 
 add_executable(dsp-unit-tests ${TEST_SOURCES})
@@ -33,6 +34,9 @@ target_link_libraries(dsp-unit-tests PRIVATE
 )
 
 target_compile_features(dsp-unit-tests PRIVATE cxx_std_17)
+
+find_package(Threads REQUIRED)
+target_link_libraries(dsp-unit-tests PRIVATE Threads::Threads)
 
 enable_testing()
 add_test(NAME DSPUnitTests COMMAND dsp-unit-tests)
