@@ -6,6 +6,8 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <mutex>
+#include <atomic>
 #include <chrono>
 
 namespace openamp {
@@ -30,7 +32,8 @@ public:
     
     // IR file loading
     bool loadIR(const std::string& path, std::string& errorMessage);
-    bool isIRLoaded() const { return !ir_.empty(); }
+    // Lock-free: the Android audio callback checks this before process().
+    bool isIRLoaded() const { return loaded_.load(std::memory_order_acquire); }
     
     // Controls
     void setMix(float mix);
@@ -41,8 +44,14 @@ public:
     void setLowCut(float hz);
     
     // Info
-    std::string getIRName() const { return irName_; }
-    size_t getIRLength() const { return ir_.size(); }
+    std::string getIRName() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return irName_;
+    }
+    size_t getIRLength() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return ir_.size();
+    }
     double getIRSampleRate() const { return irSampleRate_; }
     float getCurrentCPU() const { return cpuUsage_; }
     
@@ -55,6 +64,11 @@ private:
     float highCutHz_ = 16000.0f;
     float lowCutHz_ = 80.0f;
     
+    // Guards the IR, convolution state and prepare() fields below.
+    // process() only ever try_locks it.
+    mutable std::mutex mutex_;
+    std::atomic<bool> loaded_{false};
+
     // IR data
     std::vector<float> ir_;
     std::string irName_;

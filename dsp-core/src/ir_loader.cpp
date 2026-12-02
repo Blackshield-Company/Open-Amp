@@ -1,5 +1,6 @@
 #include "openamp/ir_loader.h"
 #include "openamp/dsp_constants.h"
+#include "openamp/wav_reader.h"
 #include <fstream>
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,7 @@ IRLoader::IRLoader() = default;
 IRLoader::~IRLoader() = default;
 
 void IRLoader::prepare(double sampleRate, uint32_t maxBlockSize) {
+    std::lock_guard<std::mutex> lock(mutex_);
     sampleRate_ = sampleRate;
     maxBlockSize_ = maxBlockSize;
     
@@ -29,6 +31,12 @@ void IRLoader::prepare(double sampleRate, uint32_t maxBlockSize) {
 }
 
 void IRLoader::process(AudioBuffer& buffer) {
+    // loadIR() swaps the IR on another thread. Never block the audio
+    // thread: if a swap is in progress, pass this block through untouched.
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return;
+    }
     if (!enabled_ || ir_.empty() || !prepared_) {
         return;
     }
@@ -74,6 +82,7 @@ void IRLoader::process(AudioBuffer& buffer) {
 }
 
 void IRLoader::reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
     std::fill(historyBuffer_.begin(), historyBuffer_.end(), 0.0f);
     historyIndex_ = 0;
     if (useFFT_) fftConvolver_.reset();
@@ -89,44 +98,63 @@ bool IRLoader::loadIR(const std::string& path, std::string& errorMessage) {
         return false;
     }
 
-    // Convert to mono if stereo
-    std::vector<float> monoSamples;
-    if (header.numChannels == 2) {
-        monoSamples.reserve(samples.size() / 2);
-        for (size_t i = 0; i + 1 < samples.size(); i += 2) {
-            monoSamples.push_back((samples[i] + samples[i + 1]) * 0.5f);
-        }
-        samples = std::move(monoSamples);
+    // Convert to mono (any channel count)
+    downmixToMono(samples, header.numChannels);
+
+    double sampleRate;
+    uint32_t maxBlockSize;
+    bool prepared;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        sampleRate = sampleRate_;
+        maxBlockSize = maxBlockSize_;
+        prepared = prepared_;
     }
 
     // Resample if needed
-    if (header.sampleRate != static_cast<uint32_t>(sampleRate_)) {
+    if (header.sampleRate != static_cast<uint32_t>(sampleRate)) {
         std::vector<float> resampled;
-        resampleIR(samples, header.sampleRate, resampled, sampleRate_);
+        resampleIR(samples, header.sampleRate, resampled, sampleRate);
         samples = std::move(resampled);
     }
 
     // Preprocess
     trimIR(samples);
     normalizeIR(samples);
-
-    // Store
-    ir_ = std::move(samples);
-    irLength_ = ir_.size();
-    irName_ = path.substr(path.find_last_of("/\\") + 1);
-    irSampleRate_ = sampleRate_;
-
-    // Choose convolution strategy: FFT for long IRs, direct for short
-    useFFT_ = (ir_.size() > maxBlockSize_);
-
-    if (useFFT_ && prepared_) {
-        fftConvolver_.prepare(ir_, maxBlockSize_);
+    if (samples.empty()) {
+        errorMessage = "IR is silent";
+        return false;
     }
 
-    // Allocate direct convolution buffers (fallback or short IR)
-    if (prepared_) {
-        historyBuffer_.resize(ir_.size() + maxBlockSize_, 0.0f);
-        historyIndex_ = 0;
+    // Build the new convolution state off the audio thread...
+    // Choose convolution strategy: FFT for long IRs, direct for short
+    const bool useFFT = (samples.size() > maxBlockSize);
+    PartitionedConvolver convolver;
+    if (useFFT && prepared) {
+        convolver.prepare(samples, maxBlockSize);
+    }
+    // Direct convolution buffers (fallback or short IR)
+    std::vector<float> history;
+    if (prepared) {
+        history.assign(samples.size() + maxBlockSize, 0.0f);
+    }
+    std::string name = path.substr(path.find_last_of("/\\") + 1);
+
+    // ...then swap it in under the lock. The old buffers are freed when the
+    // locals go out of scope, after the lock is released.
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ir_.swap(samples);
+        irLength_ = ir_.size();
+        irName_.swap(name);
+        irSampleRate_ = sampleRate;
+        useFFT_ = useFFT;
+        std::swap(fftConvolver_, convolver);
+        if (prepared) {
+            historyBuffer_.swap(history);
+            historyIndex_ = 0;
+        }
+        loaded_.store(true, std::memory_order_release);
     }
 
     return true;
@@ -134,114 +162,15 @@ bool IRLoader::loadIR(const std::string& path, std::string& errorMessage) {
 
 bool IRLoader::parseWAV(const std::string& filePath, std::vector<float>& samples,
                         WAVHeader& header, std::string& errorMessage) {
-    std::ifstream file(filePath, std::ios::binary);
-    if (!file) {
-        errorMessage = "Cannot open file: " + filePath;
+    WavData wav;
+    if (!readWav(filePath, wav, errorMessage)) {
         return false;
     }
-
-    // Read RIFF header
-    char riff[4];
-    file.read(riff, 4);
-    if (std::strncmp(riff, "RIFF", 4) != 0) {
-        errorMessage = "Not a valid WAV file (no RIFF header)";
-        return false;
-    }
-
-    uint32_t fileSize;
-    file.read(reinterpret_cast<char*>(&fileSize), 4);
-
-    char wave[4];
-    file.read(wave, 4);
-    if (std::strncmp(wave, "WAVE", 4) != 0) {
-        errorMessage = "Not a valid WAV file (no WAVE format)";
-        return false;
-    }
-
-    // Find fmt and data chunks
-    bool foundFmt = false;
-    bool foundData = false;
-    
-    while (file && (!foundFmt || !foundData)) {
-        char chunkId[4];
-        uint32_t chunkSize;
-        
-        file.read(chunkId, 4);
-        if (!file) break;
-        
-        file.read(reinterpret_cast<char*>(&chunkSize), 4);
-        if (!file) break;
-
-        if (std::strncmp(chunkId, "fmt ", 4) == 0) {
-            uint16_t audioFormat;
-            file.read(reinterpret_cast<char*>(&audioFormat), 2);
-            
-            if (audioFormat != 1) {
-                errorMessage = "Only PCM format supported (not compressed)";
-                return false;
-            }
-
-            file.read(reinterpret_cast<char*>(&header.numChannels), 2);
-            file.read(reinterpret_cast<char*>(&header.sampleRate), 4);
-            
-            uint32_t byteRate;
-            file.read(reinterpret_cast<char*>(&byteRate), 4);
-            
-            uint16_t blockAlign;
-            file.read(reinterpret_cast<char*>(&blockAlign), 2);
-            
-            file.read(reinterpret_cast<char*>(&header.bitsPerSample), 2);
-            
-            // Skip extra format bytes
-            if (chunkSize > 16) {
-                file.seekg(chunkSize - 16, std::ios::cur);
-            }
-            
-            foundFmt = true;
-        } else if (std::strncmp(chunkId, "data", 4) == 0) {
-            header.dataSize = chunkSize;
-            
-            size_t numSamples = header.dataSize / (header.bitsPerSample / 8);
-            samples.resize(numSamples);
-            
-            if (header.bitsPerSample == 16) {
-                std::vector<int16_t> rawSamples(numSamples);
-                file.read(reinterpret_cast<char*>(rawSamples.data()), header.dataSize);
-                for (size_t i = 0; i < numSamples; ++i) {
-                    samples[i] = rawSamples[i] / 32768.0f;
-                }
-            } else if (header.bitsPerSample == 24) {
-                for (size_t i = 0; i < numSamples; ++i) {
-                    uint8_t bytes[3];
-                    file.read(reinterpret_cast<char*>(bytes), 3);
-                    int32_t sample = bytes[0] | (bytes[1] << 8) | (bytes[2] << 16);
-                    if (sample & 0x800000) sample |= 0xFF000000; // Sign extend
-                    samples[i] = sample / 8388608.0f;
-                }
-            } else if (header.bitsPerSample == 32) {
-                // 32-bit WAV: assume IEEE float (most common), not integer PCM
-                std::vector<float> rawSamples(numSamples);
-                file.read(reinterpret_cast<char*>(rawSamples.data()), header.dataSize);
-                for (size_t i = 0; i < numSamples; ++i) {
-                    samples[i] = rawSamples[i];
-                }
-            } else {
-                errorMessage = "Unsupported bit depth: " + std::to_string(header.bitsPerSample);
-                return false;
-            }
-            
-            foundData = true;
-        } else {
-            // Skip unknown chunk
-            file.seekg(chunkSize, std::ios::cur);
-        }
-    }
-
-    if (!foundFmt || !foundData) {
-        errorMessage = "Invalid WAV file structure";
-        return false;
-    }
-
+    header.sampleRate = wav.sampleRate;
+    header.numChannels = wav.numChannels;
+    header.bitsPerSample = wav.bitsPerSample;
+    header.dataSize = static_cast<uint32_t>(wav.samples.size() * (wav.bitsPerSample / 8));
+    samples = std::move(wav.samples);
     return true;
 }
 
